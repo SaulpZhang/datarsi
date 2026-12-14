@@ -18,10 +18,12 @@ x-runtime: &runtime
     NVIDIA_VISIBLE_DEVICES: void
   volumes:
     - ./scripts:/opt/datarsi/scripts:ro
+    - ./agent:/opt/datarsi/agent:ro
     - ./benchmarks:/opt/datarsi/benchmarks:ro
     - ./data/bird:/data/bird
 services:
   cpu:
+    tmpfs: ["/db:mode=1777"]
     cpus: 2
     mem_limit: 40g
     <<: *runtime

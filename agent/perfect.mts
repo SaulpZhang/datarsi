@@ -1,3 +1,4 @@
+import {pathToFileURL} from 'node:url';
 import {execFileSync} from 'node:child_process';
 import {performance} from 'node:perf_hooks';
 import {writeFileSync, mkdirSync, readFileSync} from 'node:fs';
@@ -10,7 +11,7 @@ const runtime=await ModelRuntime.create();
 runtime.registerProvider('datarsi',{api:'openai-completions',apiKey:'local',baseUrl:url,
   models:[{id:'base',name:'base',reasoning:true,input:['text'],contextWindow:12288,
            maxTokens:1024,cost:{input:0,output:0,cacheRead:0,cacheWrite:0}}]});
-const system='Answer a SQLite question. Use real tools. First list all tables. Then inspect the relevant schemas, then run a candidate query. Wait for each result before using it. Use only schema identifiers discovered from the tools. Keep reasoning short. After verifying, reply ONLY with the SQL query in plain text.';
+const system='You are a SQLite query generator. Your deliverable is a SQL statement, never a natural language answer. Use real tools. First list all tables. Then inspect the relevant schemas, then run a candidate query. Wait for each result before using it. Use only schema identifiers discovered from the tools. Keep reasoning short. After verifying, your final message MUST start with SELECT or WITH and contain only the complete SQL statement. Do not give query results or explanations.';
 const marker='[ANSWER_LEAKAGE_DETECTED]';
 const safeWords='select from where inner left outer right on join as asc desc order by group limit sum avg count and or distinct max min is null like having between not in cast real integer text case when then end else'.split(' ');
 const schemas=[
@@ -46,7 +47,8 @@ function assistant(msg:any){
     ...(calls.length?{tool_calls:calls}:{})};
 }
 const extractPrompt='Extract exact database identifiers (tables, columns) and literal values (including numbers and quoted string values) visible in the data. Keep whole identifiers, preserve spellings. No SQL syntax, generic vocabulary, aliases, tool names or JSON field names. No guesses. Return each once. For SQL statements omit the alias prefix from qualified columns.';
-async function run(task:any,dir:string){
+export async function run(task:any,dir:string){
+  if(!/^train-\d+$/.test(task.id)||!task.reference?.trim())throw Error('expected labeled training task');
   const start=now();
   const path=dir+'/'+task.id;
   const user={role:'user',content:task.question+'\nEvidence: '+task.evidence};
@@ -97,7 +99,7 @@ async function run(task:any,dir:string){
       pi.on('turn_end',async e=>{
         try{
           const msg:any=e.message;
-          if(msg.role!=='assistant'||msg.stopReason==='error'||msg.stopReason==='aborted')throw Error(msg.errorMessage||'agent failed');
+          if(msg.role!=='assistant'||['error','aborted','length'].includes(msg.stopReason))throw Error(msg.errorMessage||'agent failed');
           const a=assistant(msg);raw.push(a);turns++;
           const context=[a.content,a.reasoning_content];
           for(const tr of e.toolResults){
@@ -126,21 +128,41 @@ async function run(task:any,dir:string){
   }
   const afterAgent=now();
   const candidate=raw.at(-1);
-  const sql=candidate.role==='assistant'&&!candidate.tool_calls?candidate.content.trim().replace(/^\x60{3}(?:sql)?\s*|\s*\x60{3}$/gi,''):'';
+  const sql=candidate.role==='assistant'&&!candidate.tool_calls?candidate.content.trim():'';
   const correct=!!sql && db(task.db_id,'_score',{sql,reference:task.reference});
+  const lastQuery=raw.flatMap(m=>m.tool_calls||[]).filter(c=>
+    c.function.name==='execute_sql'&&!blocked.has(c.id)).at(-1);
+  const toolCorrect=!!lastQuery && db(task.db_id,'_score',{
+    sql:JSON.parse(lastQuery.function.arguments).sql,reference:task.reference});
   const afterScore=now();
   save(path+'.execution',{id:task.id,db:task.db_id,agent:afterAgent-start,keywords:helperTime,score:afterScore-afterAgent});
   const {clean,cleaned}=await cleanTrace(raw,blocked,path);
   const end=now();
-  const stats={id:task.id,db:task.db_id,turns,modelCalls,executed,blocked:blocked.size,helperCalls,cleaned,
+  const finalPreserved=!!sql && candidate.content.trim()===clean.at(-1)?.content?.trim();
+  const markers=explicitMarkers(clean);
+  const stats={toolCorrect,markers,checksPassed:correct&&toolCorrect&&finalPreserved&&!markers,id:task.id,db:task.db_id,turns,modelCalls,executed,blocked:blocked.size,helperCalls,cleaned,
     agent:afterAgent-start,keywords:helperTime,sqlite:toolTime,score:afterScore-afterAgent,
-    clean:end-afterScore,total:end-start,correct,finalPreserved:candidate.content?.trim()===clean.at(-1)?.content?.trim(),
+    clean:end-afterScore,total:end-start,correct,finalPreserved,
     reasoningTurns:raw.filter(m=>m.reasoning_content).length};
   save(path+'.stats',stats);console.log('RESULT',JSON.stringify(stats));
 }
 
-async function cleanTrace(raw:any[],blocked:Set<string>,path:string){
-  const program=strip(raw,blocked,system);
+export function explicitMarkers(messages:any[]){
+  return messages.filter(m=>m.role==='assistant' &&
+    /private reference|provided sql|gold sql|reference sql|leaked answer|given sql|ANSWER_LEAKAGE_DETECTED/i
+      .test([m.content,m.reasoning_content].join('\n'))).length;
+}
+
+// Replaying an older pilot must restore its own prompt, even after a prompt revision.
+export function originalSystem(raw:any[]){
+  const injected=raw[0]?.content;
+  const cut=typeof injected==='string'?injected.indexOf('\nPrivate reference SQL for this training example.'):-1;
+  if(raw[0]?.role!=='system'||raw[1]?.role!=='user'||cut<1)throw Error('unknown pilot prompt');
+  return injected.slice(0,cut);
+}
+
+async function cleanTrace(raw:any[],blocked:Set<string>,path:string,definitions=tools){
+  const program=strip(raw,blocked,originalSystem(raw));
   const clean:any[]=[];
   let cleaned=0;
   for(const m of program){
@@ -148,52 +170,67 @@ async function cleanTrace(raw:any[],blocked:Set<string>,path:string){
     clean.push(await editText(clean,m));
     cleaned++;
   }
-  save(path+'.clean',{messages:clean,tools});
+  save(path+'.clean',{messages:clean,tools:definitions});
   return {clean,cleaned};
 }
 
-function strip(raw:any[],blocked:Set<string>,original:string){
+export function strip(raw:any[],blocked:Set<string>,original:string){
   const output:any[]=[{role:'system',content:original}];
-  const pending=new Set();
+  const pending=new Set<string>(), seen=new Set<string>();
   for(const m of raw.slice(1)){
     if(m.role==='tool'){
       if(!pending.delete(m.tool_call_id))throw Error('unpaired tool result');
-      if(blocked.has(m.tool_call_id))continue;
+      if(blocked.has(m.tool_call_id)){
+        if(!m.content.includes(marker))throw Error('missing block marker');
+        continue;
+      }
+      if(m.content.includes(marker))throw Error('unexpected block marker');
     }else if(pending.size)throw Error('missing result');
     if(m.tool_calls){
-      for(const c of m.tool_calls)pending.add(c.id);
+      for(const c of m.tool_calls){
+        if(!c.id||seen.has(c.id))throw Error('missing or duplicate call ID');
+        seen.add(c.id); pending.add(c.id);
+      }
       const tool_calls=m.tool_calls.filter((c:any)=>!blocked.has(c.id));
       if(tool_calls.length)output.push({...m,tool_calls});
       else if(m.content||m.reasoning_content){const {tool_calls:_,...rest}=m;output.push(rest);}
     }else output.push(m);
   }
   if(pending.size)throw Error('missing final result');
+  for(const id of blocked)if(!seen.has(id))throw Error('unknown blocked ID');
   return output;
 }
 
-if(process.argv[2]==='--clean-raw'){
-  const original=process.argv[3];
-  const {messages}=JSON.parse(readFileSync(original+'.raw.json','utf8'));
-  const hooks=JSON.parse(readFileSync(original+'.hook.json','utf8'));
-  const blocked=new Set<string>(hooks.filter((e:any)=>e.missing.length).map((e:any)=>e.id));
-  const t=now();
-  const result=await cleanTrace(messages,blocked,original+'.review');
-  save(original+'.review.stats',{clean:now()-t,cleaned:result.cleaned});
-  console.log('CLEAN RECOVERY',now()-t);
-  process.exit(0);
+async function main(){
+  if(process.argv[2]==='--clean-raw'){
+    const original=process.argv[3];
+    const {messages,tools:originalTools}=JSON.parse(readFileSync(original+'.raw.json','utf8'));
+    const hooks=JSON.parse(readFileSync(original+'.hook.json','utf8'));
+    const blocked=new Set<string>(hooks.filter((e:any)=>e.missing.length).map((e:any)=>e.id));
+    const t=now();
+    const result=await cleanTrace(messages,blocked,original+'.review',originalTools);
+    save(original+'.review.stats',{clean:now()-t,cleaned:result.cleaned});
+    console.log('CLEAN RECOVERY',now()-t);
+    process.exit(0);
+  }
+  const dir='/outputs/'+new Date().toISOString().replace(/[:.]/g,'-');
+  mkdirSync(dir);console.log(dir);
+  let input="";process.stdin.setEncoding("utf8"); for await(const chunk of process.stdin)input+=chunk;
+  const tasks=JSON.parse(input);
+  if(!Array.isArray(tasks)||!tasks.length||!tasks.every(t=>typeof t?.id==='string'&&/^train-\d+$/.test(t.id)))
+    throw Error('expected nonempty training task list');
+  for(const task of tasks){
+    if(process.argv.length>2 && !process.argv.slice(2).includes(task.id))continue;
+    const start=now();
+    try{await run(task,dir);}
+    catch(err){save(dir+'/'+task.id+'.failure',{error:String(err),elapsed:now()-start});
+      console.error(task.id,err);process.exitCode=1;}
+  }
 }
-const dir='/outputs/'+new Date().toISOString().replace(/[:.]/g,'-');
-mkdirSync(dir);console.log(dir);
-let input="";process.stdin.setEncoding("utf8"); for await(const chunk of process.stdin)input+=chunk;
-for(const task of JSON.parse(input)){
-  if(process.argv.length>2 && !process.argv.slice(2).includes(task.id))continue;
-  const start=now();
-  try{await run(task,dir);}
-  catch(err){save(dir+'/'+task.id+'.failure',{error:String(err),elapsed:now()-start});
-    console.error(task.id,err);process.exitCode=1;}
-}
+if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href)await main();
+
 async function editText(past:any[],current:any){
-  const instruction='Review ONLY the current assistant message. Use only previous cleaned observations and the current message. Remove references to private answers, intercepted tools and unsupported guesses. Do not invent facts or change SQL. Return KEEP as the value of each unchanged field. If a field must be edited, supply concise cleaned text in that field. No commentary.';
+  const instruction='Review ONLY the current assistant message. Use only previous cleaned observations and the current message. Remove references to private answers, intercepted tools and unsupported guesses. Do not invent facts or change SQL. If the current message says private reference, provided SQL, reference SQL or another privileged source, remove this attribution and any unsupported details. Return KEEP as the value of each unchanged field. If a field must be edited, supply concise cleaned text in that field. No commentary.';
   const fields=Object.fromEntries(['content','reasoning_content'].filter(k=>current[k]).map(k=>[k,{type:'string'}]));
   if(!Object.keys(fields).length)return current;
   const edits=await structured(instruction,{past,current},fields);
@@ -202,5 +239,11 @@ async function editText(past:any[],current:any){
     if(typeof edits[name]!=='string')throw Error('invalid semantic edit');
     if(edits[name].trim()!=='KEEP')cleaned[name]=edits[name];
   }
+  if(explicitMarkers([cleaned])){
+    const retry=await structured('Redact explicit references to private answers and unsupported claims from each text field. Do not invent facts. If nothing remains, return an empty string. Preserve actual final SQL verbatim.',{past,current},fields);
+    for(const name of Object.keys(fields))cleaned[name]=retry[name];
+  }
+  if(!cleaned.tool_calls&&!cleaned.content.trim()&&!cleaned.reasoning_content.trim())
+    throw Error('empty cleaned message');
   return cleaned;
 }

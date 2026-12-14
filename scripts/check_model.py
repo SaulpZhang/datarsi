@@ -1,5 +1,6 @@
 """Validate the actual student weights on CPU, without decoding or updating them."""
 import os
+import sys
 
 import torch
 from peft import LoraConfig, get_peft_model
@@ -23,3 +24,10 @@ with torch.no_grad():
     logits = student(input_ids=inputs, use_cache=False, logits_to_keep=1).logits
     assert torch.isfinite(logits).all()
 print("Qwen3.5-9B language weights + LoRA, finite BF16 CPU forward", tuple(logits.shape))
+
+if "--temporary-lora" in sys.argv:
+    from pathlib import Path
+    dest = Path(os.environ["ADAPTER_PATH"]).resolve()
+    if dest.parent != Path("/tmp") or not dest.name.startswith("qa-adapter.") or any(dest.iterdir()):
+        raise ValueError("expected a fresh temporary adapter directory")
+    student.save_pretrained(dest, save_embedding_layers=False)

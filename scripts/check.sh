@@ -4,3 +4,5 @@ node --input-type=module -e 'import {createAgentSession} from "@earendil-works/p
 python3 -c 'import vllm; print("vLLM", vllm.__version__)'
 /opt/train/bin/python scripts/check_runtime.py
 python3 -m unittest discover -s benchmarks/bird -v
+tsc --noEmit --strict --target es2023 --module nodenext --allowImportingTsExtensions --skipLibCheck agent/*.mts
+node --test --test-timeout=45000 agent/test.mts

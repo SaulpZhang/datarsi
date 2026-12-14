@@ -22,16 +22,32 @@ def run(db_id, operation, args):
         return {name: info.get(name, "Unknown table") for name in names}
     if operation == "execute_sql":
         result = rows(path, args["sql"], timeout=5, limit=1000)
-        return {"distinct_rows": len(result), "sample": sorted(result, key=repr)[:3]}
+        return {"distinct_rows": len(result), "sample": sorted(result, key=repr)[:3],
+                "submission": "If verified, submit the SQL statement itself. Do not report the result values."}
     if operation == "_score":
         return score(path, args["sql"], args["reference"])
     raise ValueError("unknown tool")
 
 
+def render(value, limit=3400):
+    text = json.dumps(value, default=str, ensure_ascii=False)
+    if len(text) <= limit:
+        return text
+    # Never slice the JSON envelope. Explicitly identify partial observations.
+    preview = text[:limit]
+    while True:
+        output = json.dumps({"truncated": True, "preview": preview}, ensure_ascii=False)
+        if len(output) <= limit:
+            return output
+        if not preview:
+            raise ValueError("limit too small for truncation envelope")
+        preview = preview[:len(preview) * 3 // 4]
+
+
 if __name__ == "__main__":
     try:
         value = run(sys.argv[1], sys.argv[2], json.load(sys.stdin))
-        print(json.dumps(value, default=str, ensure_ascii=False)[:3400])
+        print(render(value))
     except (sqlite3.Error, ValueError, KeyError) as exc:
         if sys.argv[2] == "_score":
             raise

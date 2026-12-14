@@ -24,10 +24,10 @@ def audit(path):
     query = [json.loads(c['function']['arguments'])['sql']
              for c in calls if c['function']['name']=='execute_sql']
     sql = query[-1] if query else ''
-    if not sql:
-        raise ValueError(f'{key} no executed SQL')
+    final = raw[-1]
+    submitted = final["content"] if final["role"] == "assistant" and not final.get("tool_calls") else ""
     print(key, 'calls', len(calls), 'blocked', len(blocked),
-          'tool_EX', score(db, sql, gold[key]), 'final_text_EX', score(db, raw[-1]['content'], gold[key]))
+          'tool_EX', bool(sql) and score(db, sql, gold[key]), 'final_text_EX', bool(submitted) and score(db, submitted, gold[key]))
     for file in path.parent.glob(key + '.*clean.json'):
         ms = read(file)['messages']
         assert ms[0]['content']==raw[0]['content'].split('\nPrivate reference SQL')[0]
@@ -44,6 +44,12 @@ def audit(path):
             print(suffix,read(stats))
 
 
-for arg in sys.argv[1:]:
-    for path in sorted(Path(arg).glob('*.raw.json')):
-        audit(path)
+if __name__ == "__main__":
+    if not sys.argv[1:]:
+        raise SystemExit('expected one or more output directories')
+    for arg in sys.argv[1:]:
+        paths = sorted(Path(arg).glob('*.raw.json'))
+        if not paths:
+            raise SystemExit(f'no raw trajectories in {arg}')
+        for path in paths:
+            audit(path)

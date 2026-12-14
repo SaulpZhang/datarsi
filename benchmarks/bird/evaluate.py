@@ -1,4 +1,5 @@
 """Local BIRD EX, following the upstream set-of-rows comparison."""
+import re
 import sqlite3
 import time
 from contextlib import closing
@@ -30,11 +31,18 @@ def rows(path, sql, timeout=30, limit=100_000):
         return set(result)
 
 
+def submission(text):
+    """Only a standalone query or one fenced SQL block is a submission."""
+    text = text.strip()
+    fence = re.fullmatch(r"\x60{3}(?:(?:sqlite|sql)\s+)?\s*(.*?)\s*\x60{3}", text, re.I | re.S)
+    return fence[1].strip() if fence else text
+
+
 def score(path, prediction, reference):
     # Reference failures must surface as evaluation errors, not student failures.
     expected = rows(path, reference)
     try:
-        got = rows(path, prediction)
+        got = rows(path, submission(prediction))
     except (sqlite3.Error, ValueError, OverflowError):
         return False
     return got == expected

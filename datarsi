@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 export HOST_UID="$(id -u)" HOST_GID="$(id -g)"
 export MODEL_ROOT="${MODEL_ROOT:-$PWD/models/Qwen3.5-9B}"
-if [[ "${1:-}" =~ ^(gpu-check|serve|smoke|model-check|pilot)$ && "$MODEL_ROOT" == "$PWD/models/Qwen3.5-9B" ]]; then
+if [[ "${1:-}" =~ ^(gpu-check|serve|smoke|smoke-lora|model-check|pilot)$ && "$MODEL_ROOT" == "$PWD/models/Qwen3.5-9B" ]]; then
   ./scripts/link-model.sh
 fi
 mkdir -p data/bird checkpoints outputs
@@ -53,5 +53,7 @@ case "${1:-help}" in
   pilot) cpu python3 benchmarks/bird/pilot_input.py | gpu pilot ;;
   serve) gpu bash scripts/serve.sh ;;
   smoke) gpu bash scripts/smoke.sh ;;
-  *) echo 'Usage: ./datarsi {setup|build|check|prepare [dev train]|model-check|gpu-check|serve|smoke|pilot}' ;;
+  smoke-lora) gpu bash scripts/smoke.sh --temporary-lora ;;
+  *) echo 'Usage: ./datarsi {setup|build|check|prepare [dev train]|model-check|gpu-check|serve|smoke|smoke-lora|pilot}'
+     [[ "${1:-help}" =~ ^(help|--help|-h)$ ]] || exit 2 ;;
 esac

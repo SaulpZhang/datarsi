@@ -43,3 +43,41 @@ class BirdTests(unittest.TestCase):
         self.assertEqual(prepare(self.root, "train"), {"tiny"})
         self.assertNotIn("SELECT", (self.root / "train/tasks.jsonl").read_text())
         self.assertEqual(prepare(self.root, "train"), {"tiny"})
+
+    def test_submission_format(self):
+        for text in ["SELECT 2", "```sql\nSELECT 2\n```", "```SQLite\nSELECT 2;\n```"]:
+            self.assertTrue(score(self.path, text, "SELECT 2"))
+        for text in ["2", "the answer is 2", "SELECT 2; SELECT 2", ""]:
+            self.assertFalse(score(self.path, text, "SELECT 2"))
+
+    def test_timeout_row_cap_and_clean_connection(self):
+        with self.assertRaises(ValueError):
+            rows(self.path, "SELECT x FROM t", limit=2)
+        with self.assertRaises(sqlite3.OperationalError):
+            rows(self.path, "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n) SELECT sum(i) FROM n", timeout=0)
+        self.assertEqual(rows(self.path, "SELECT 7"), {(7,)})
+
+    def test_tool_payload(self):
+        from tool import render, run
+        for value in [False, True, {"name": "列名"}, ["t1","t2"]]:
+            self.assertEqual(json.loads(render(value)), value)
+        huge = {"description": '"\\\n数据库' * 3000}
+        with self.assertRaises(ValueError):
+            render(huge, limit=5)
+        payload = render(huge)
+        self.assertLessEqual(len(payload), 3400)
+        self.assertTrue(json.loads(payload)["truncated"])
+        with self.assertRaises(ValueError):
+            run("../invalid", "list_tables", {})
+
+    def test_invalid_split(self):
+        from prepare import verify
+        task = {"id":"train-0", "db_id":"tiny", "question":"x", "evidence":""}
+        (self.root / "tasks.jsonl").write_text(json.dumps(task))
+        (self.root / "gold.json").write_text(json.dumps({"train-1":"SELECT 1"}))
+        with self.assertRaises(ValueError):
+            verify(self.root)
+        (self.root / "gold.json").write_text(json.dumps({"train-0":"SELECT 1"}))
+        (self.root / "tasks.jsonl").write_text(json.dumps(dict(task, SQL="SELECT 1")))
+        with self.assertRaises(ValueError):
+            verify(self.root)
