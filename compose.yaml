@@ -1,0 +1,52 @@
+name: datarsi
+x-runtime: &runtime
+  image: datarsi:0.1-cu129
+  pull_policy: never
+  user: "${HOST_UID}:${HOST_GID}"
+  init: true
+  network_mode: none
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  working_dir: /opt/datarsi
+  environment: &common
+    HOME: /tmp
+    HF_HUB_OFFLINE: "1"
+    OMP_NUM_THREADS: "2"
+    VLLM_NO_USAGE_STATS: "1"
+    VLLM_HOST_IP: "127.0.0.1"
+    MODEL_PATH: "/model"
+    NVIDIA_VISIBLE_DEVICES: void
+  volumes:
+    - ./scripts:/opt/datarsi/scripts:ro
+    - ./benchmarks:/opt/datarsi/benchmarks:ro
+    - ./data/bird:/data/bird
+services:
+  cpu:
+    cpus: 2
+    mem_limit: 40g
+    <<: *runtime
+    build: ./docker
+  gpu:
+    <<: *runtime
+    shm_size: 4gb
+    environment:
+      <<: *common
+      NVIDIA_VISIBLE_DEVICES: "${GPU_UUID:-void}"
+    volumes:
+      - ./scripts:/opt/datarsi/scripts:ro
+      - ./benchmarks:/opt/datarsi/benchmarks:ro
+      - type: bind
+        source: ${MODEL_ROOT:-./models}
+        target: /model
+        read_only: true
+        bind:
+          create_host_path: false
+      - ./checkpoints:/checkpoints
+      - ./outputs:/outputs
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["${GPU_UUID:-void}"]
+              capabilities: [gpu]

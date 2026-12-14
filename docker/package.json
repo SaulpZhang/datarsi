@@ -1,0 +1,10 @@
+{
+  "name": "datarsi-runtime",
+  "version": "0.1.0",
+  "private": true,
+  "dependencies": {
+    "@earendil-works/pi-coding-agent": "1.10.0",
+    "@types/node": "22.20.8",
+    "typescript": "5.9.3"
+  }
+}

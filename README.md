@@ -1,0 +1,43 @@
+# DataRSI
+
+本阶段交付可迁移的单卡运行环境、BIRD-SQL 数据准备和局部执行结果评分。Pi Agent 的采集、清洗、纠正和迭代 SFT 由后续阶段实现。环境检查不会启动正式实验。开发约束见 [AGENTS.md](AGENTS.md)。
+
+## 启动
+
+宿主机需要 Linux x86_64、Docker Engine、Compose、Bash、curl、flock 和 sha256sum。实卡检查还需要兼容 CUDA 12.9 的 NVIDIA 驱动和 NVIDIA Container Toolkit。推理、训练和 Node 依赖均在镜像内。当前服务器使用项目目录 /home/zqj/datarsi。
+
+准备好 [Qwen3.5-9B](https://huggingface.co/Qwen/Qwen3.5-9B) 的完整本地目录后，在仓库根目录运行以下命令。已准备好 models/Qwen3.5-9B 时可省略 MODEL_ROOT。
+
+```bash
+MODEL_ROOT=/absolute/path/to/Qwen3.5-9B ./datarsi setup
+```
+
+setup 在镜像不存在时构建，随后执行离线检查，下载并展开开发集和训练集，最后用 CPU 验证真实权重。重复运行会复用现有文件。若调整 Dockerfile 或依赖锁，显式执行 `./datarsi build`。模型文件夹必须包含配置、tokenizer 和所有权重文件，不能有指向挂载外的链接。默认脚本会尝试从宿主 HF 缓存中的固定快照建立只读模型目录，同一文件系统使用硬链接，不要原地修改。快照为 `c202236235762e1c871ad0ccb60c8ee5ba337b9a`。
+
+| 入口 | 行为 |
+|---|---|
+| `./datarsi build` | 从锁定摘要的 vLLM 和 Node 基础镜像构建 datarsi:0.1-cu129 |
+| `./datarsi check` | CPU 检查 Pi、vLLM、微型随机 Qwen3.5 的 BF16 LoRA 反向传播、保存重载和 BIRD 单测 |
+| `./datarsi prepare dev train` | 下载缺失压缩包、校验、解包并验证任务和数据库，已展开目录只做验证 |
+| `./datarsi model-check` | CPU 加载真实 9B 语言权重，挂接临时 LoRA 并做四个 token 的前向检查 |
+| `./datarsi gpu-check` | 在唯一允许的 GPU 上验证微型 BF16 LoRA，不运行 9B 训练 |
+| `./datarsi smoke` | 临时启动 vLLM，对 9B 发送一条合成请求，退出服务 |
+| `./datarsi serve` | 前台运行 vLLM，监听容器内 127.0.0.1:8000，无宿主端口映射 |
+
+GPU 启动入口在当前服务器固定检查 nvidia-smi 索引 3，按 UUID 暴露单卡。发现计算进程、明显负载或本项目锁被占用即退出，禁止换卡。容器内该卡编号为 cuda:0。迁移至其他服务器时可显式指定 DATARSI_GPU_INDEX。预检不能替代集群资源预留。服务检查使用 4096 上下文、单并发和 eager 模式，仅供兼容性验证。无检查点时模型名为 base，存在 checkpoints/latest 时同时加载 student 适配器。当前入口按最大 rank 64 配置。
+
+## 镜像
+
+- 系统 python3 用于 vLLM 0.29.0。/opt/train/bin/python 用于 Transformers 5.16.1、PEFT 0.20.0 和 Accelerate 1.14.0。训练虚拟环境继承不可变基础镜像的 PyTorch 2.13.0+cu129 和 Transformers，PEFT 仅装在训练环境中。
+- Node 22.23.5 和 Pi SDK 1.10.0 按 docker/package-lock.json 安装。依赖位于 /opt/node_modules。源码挂载到 /opt/datarsi 下，镜像不包含项目源码、数据或密钥。
+- 构建需要联网。Compose 运行时禁用外网。CPU 容器限制为两核、40 GiB 内存，真实权重检查需要足够的宿主内存。
+- 迁移时可在原服务器执行 `docker save datarsi:0.1-cu129 | gzip -1 > datarsi-image.tar.gz`，目标机执行 `docker load -i datarsi-image.tar.gz`。单独同步 Git 仓库、模型目录、data/bird/train 和 data/bird/dev。需要续训时附带 checkpoints/latest 及其实际目标目录。目标机执行 `./datarsi setup`。离线复用已展开数据无需原始 zip。
+
+## 数据与评分
+
+采用 [BIRD 官方 train/dev](https://bird-bench.github.io/) SQLite 版本。下载脚本支持断点续传，校验值来自本次固定的上游文件，见 [SHA256SUMS](benchmarks/bird/SHA256SUMS)。更换版本时使用独立数据目录，勿混用。解包仅保存题面、标注及 SQLite 文件，保留下载包。请为原始包、嵌套包及展开数据预留足够磁盘。
+
+- data/bird/{train,dev}/tasks.jsonl 仅含 id、db_id、question 和 evidence。训练集 ID 使用题目行号，开发集使用官方 question_id，均带 split 前缀。
+- gold.json 存放独立的标准 SQL 映射。db/ 为数据库。不要将整个数据目录暴露给 Agent，工具只允许访问当前任务数据库。CPU 准备容器是受信任的数据处理端。
+- [本地 EX 函数](benchmarks/bird/evaluate.py) 参考[官方实现](https://github.com/AlibabaResearch/DAMO-ConvAI/blob/main/bird/llm/src/evaluation.py)比较行集合，忽略行顺序和重复，使用只读连接。增加了 SQLite 指令回调超时和返回行数上限，不能等同于官方排行榜结果。生产评测仍需独立受限的执行进程和硬超时。
+- 检查文件存在、数据库可读和模型兼容性不代表完成了基准测试。

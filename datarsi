@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+export HOST_UID="$(id -u)" HOST_GID="$(id -g)"
+export MODEL_ROOT="${MODEL_ROOT:-$PWD/models/Qwen3.5-9B}"
+if [[ "${1:-}" =~ ^(gpu-check|serve|smoke|model-check)$ && "$MODEL_ROOT" == "$PWD/models/Qwen3.5-9B" ]]; then
+  ./scripts/link-model.sh
+fi
+mkdir -p data/bird checkpoints outputs
+cpu() { docker compose run --rm -T cpu "$@"; }
+gpu() {
+  local index=3
+  if [[ "$(hostname -s)" != user-Super-Server ]]; then
+    index="${DATARSI_GPU_INDEX:-3}"
+  fi
+  [[ "$index" =~ ^[0-9]+$ ]] || exit 2
+  if [[ ! -r "$MODEL_ROOT/config.json" ]]; then
+    echo "Set MODEL_ROOT to a complete Qwen3.5-9B directory." >&2; exit 2
+  fi
+  GPU_UUID=$(nvidia-smi -i "$index" --query-gpu=uuid --format=csv,noheader)
+  [[ "$GPU_UUID" == GPU-* ]] || exit 2
+  export GPU_UUID
+  exec 9>".local-gpu.lock"
+  flock -n 9 || { echo "Another DataRSI process holds GPU $index" >&2; exit 1; }
+  local pids state util used
+  pids=$(nvidia-smi -i "$GPU_UUID" --query-compute-apps=pid --format=csv,noheader)
+  state=$(nvidia-smi -i "$GPU_UUID" --query-gpu=utilization.gpu,memory.used --format=csv,noheader,nounits)
+  IFS=", " read -r util used <<< "$state"
+  if [[ -n "$pids" || ! "$util" =~ ^[0-9]+$ || ! "$used" =~ ^[0-9]+$ ]] || (( util > 1 || used > 128 )); then
+    echo "GPU $index has other users or is busy ($state). Will not switch cards." >&2
+    exit 1
+  fi
+  echo "Host GPU $index ($GPU_UUID) -> cuda:0"
+  docker compose run --rm -T gpu "$@"
+}
+case "${1:-help}" in
+  setup)
+    docker image inspect datarsi:0.1-cu129 >/dev/null 2>&1 || ./datarsi build
+    ./datarsi check
+    ./datarsi prepare dev train
+    ./datarsi model-check ;;
+  build) docker compose build cpu ;;
+  check) cpu bash scripts/check.sh ;;
+  prepare) shift; (($#)) || set -- dev train; ./scripts/download-bird.sh "$@"
+           cpu python3 benchmarks/bird/prepare.py "$@" ;;
+  model-check) docker compose run --rm -T -v "$MODEL_ROOT:/model:ro" cpu /opt/train/bin/python scripts/check_model.py ;;
+  gpu-check) gpu /opt/train/bin/python scripts/check_runtime.py --gpu ;;
+  serve) gpu bash scripts/serve.sh ;;
+  smoke) gpu bash scripts/smoke.sh ;;
+  *) echo 'Usage: ./datarsi {setup|build|check|prepare [dev train]|model-check|gpu-check|serve|smoke}' ;;
+esac
