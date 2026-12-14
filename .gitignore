@@ -1,0 +1,14 @@
+.local/
+.env
+data/
+models/
+outputs/
+checkpoints/
+*.safetensors
+*.tar
+*.tar.gz
+__pycache__/
+*.py[cod]
+.pytest_cache/
+node_modules/
+.DS_Store
